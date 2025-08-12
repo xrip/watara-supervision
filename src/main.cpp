@@ -13,7 +13,7 @@ static M6502 cpu;
 
 static uint8_t VRAM[8192];
 static uint8_t RAM[8192];
-static uint8_t ROM[128 << 10];
+uint8_t ROM[128 << 10];
 
 #define WATARA_SCREEN_WIDTH 160
 #define WATARA_SCREEN_HEIGHT 160
@@ -32,12 +32,13 @@ static uint8_t *key_status = (uint8_t *) mfb_keystatus();
 size_t rom_size;
 
 static uint8_t irq_timer_counter = 0;
-static uint8_t irq_timer_expired = true;
+static bool irq_timer_flag = false;
+static int irq_timer_cycle_count = 0;
 
-static uint8_t irq_enabled = true;
+static uint8_t irq_enabled = false;
 static uint8_t nmi_enabled = true;
 static uint16_t timer_prescaler = 256;
-static uint16_t bank = 0;
+uint16_t bank = 0;
 
 uint8_t lcd_registers[4] = {
         160, // LCD_X_Size
@@ -45,6 +46,9 @@ uint8_t lcd_registers[4] = {
         0,   // X_Scroll
         0,   // Y_Scroll
 };
+
+static uint8_t dma_regs[5] = {0};
+static bool dma_pending = false;
 
 static inline void readfile(const char *pathname, uint8_t *dst) {
 
@@ -86,72 +90,26 @@ DWORD WINAPI SoundThread(LPVOID lpParam) {
         int16_t audio_buffers[4][AUDIO_BUFFER_LENGTH * 2];
         waveHeaders[i] = {
             .lpData = (char *) audio_buffers[i],
-            .dwBufferLength = AUDIO_BUFFER_LENGTH * 2,
+            .dwBufferLength = AUDIO_BUFFER_LENGTH * 4,
         };
         waveOutPrepareHeader(hWaveOut, &waveHeaders[i], sizeof(WAVEHDR));
         waveHeaders[i].dwFlags |= WHDR_DONE;
     }
     WAVEHDR *currentHeader = waveHeaders;
 
-
     while (1) {
-        if (WaitForSingleObject(waveEvent, INFINITE)) {
-            //            fprintf(stderr, "Failed to wait for event.\n");
-            return 1;
+        if (currentHeader->dwFlags & WHDR_DONE) {
+             WaitForSingleObject(updateEvent, INFINITE);
+             ResetEvent(updateEvent);
+             memcpy(currentHeader->lpData, audio_buffer, AUDIO_BUFFER_LENGTH * 4);
+             waveOutWrite(hWaveOut, currentHeader, sizeof(WAVEHDR));
+             currentHeader++;
+             if (currentHeader == waveHeaders + 4) { currentHeader = waveHeaders; }
         }
-
-        if (!ResetEvent(waveEvent)) {
-            //            fprintf(stderr, "Failed to reset event.\n");
-            return 1;
-        }
-
-        // Wait until audio finishes playing
-        while (currentHeader->dwFlags & WHDR_DONE) {
-            WaitForSingleObject(updateEvent, INFINITE);
-            ResetEvent(updateEvent);
-            //            PSG_calc_stereo(&psg, audiobuffer, AUDIO_BUFFER_LENGTH);
-            memcpy(currentHeader->lpData, audio_buffer, AUDIO_BUFFER_LENGTH * 2);
-            waveOutWrite(hWaveOut, currentHeader, sizeof(WAVEHDR));
-            //waveOutPrepareHeader(hWaveOut, currentHeader, sizeof(WAVEHDR));
-            currentHeader++;
-            if (currentHeader == waveHeaders + 4) { currentHeader = waveHeaders; }
-        }
+        WaitForSingleObject(waveEvent, 1);
+        ResetEvent(waveEvent);
     }
     return 0;
-}
-
-DWORD WINAPI TicksThread(LPVOID lpParam) {
-    LARGE_INTEGER start, current, queryperf;
-
-
-    QueryPerformanceFrequency(&queryperf);
-    uint32_t hostfreq = (uint32_t) queryperf.QuadPart;
-
-    QueryPerformanceCounter(&start); // Get the starting time
-    uint32_t last_sound_tick = 0;
-
-
-    updateEvent = CreateEvent(NULL, 1, 1, NULL);
-    while (1) {
-        QueryPerformanceCounter(&current); // Get the current time
-
-        // Calculate elapsed time in ticks since the start
-        uint32_t elapsedTime = (uint32_t) (current.QuadPart - start.QuadPart);
-
-        if (elapsedTime - last_sound_tick >= hostfreq / SOUND_FREQUENCY) {
-            const int16_t sample =  sound_generate_sample();
-
-            audio_buffer[sample_index++] = sample;
-            audio_buffer[sample_index++] = sample;
-
-            if (sample_index >= AUDIO_BUFFER_LENGTH) {
-                SetEvent(updateEvent);
-                sample_index = 0;
-            }
-
-            last_sound_tick = elapsedTime;
-        }
-    }
 }
 
 extern "C" uint8_t Rd6502(uint16_t address) {
@@ -164,83 +122,45 @@ extern "C" uint8_t Rd6502(uint16_t address) {
     }
 
     if (address == 0x2024) {
-        printf("IRQ timer STATUS reset\n");
-        irq_timer_expired = true;
-        return 1;
-    }
-
-/* Reset Sound DMA IRQ flag:
-        7       0
-        ---------
-        ???? ????
-
-        When this register is read, it resets the audio DMA IRQ flag (clears status reg bit too)
- */
-    if (address == 0x2025) {
-        printf("Sound DMA STATUS reset\n");
+        irq_timer_flag = false;
         return 0;
     }
 
-/* IRQ Status:
-    7       0
-    ---------
-    ???? ??DT
+    if (address == 0x2025) {
+        return 0;
+    }
 
-    D: DMA Audio system (1 = DMA audio finished)
-    T: IRQ Timer expired (1 = expired)
-*/
     if (address == 0x2027) {
-        printf("IRQ STATUS read\n");
-        return irq_timer_expired;
+        uint8_t status = 0;
+        if (irq_timer_flag) status |= 1;
+        return status;
     }
 
     if (address >= 0x2000 && address <= 0x2007) {
         return lcd_registers[address & 3];
     }
 
-/* 2020 - Controller
-
-    Controller:
-    7       0
-    ---------
-    SLAB UDLR
-
-    S: Start button
-    L: Select button
-    A: A button
-    B: B button
-    U: Up on D-pad
-    D: Down on D-pad
-    L: Left on D-pad
-    R: Right on D-pad
-
-    Pressing a button results in that bit going LOW.  Bits are high for buttons that are not pressed. (i.e. the register returns FFh when no buttons are pressed).
-*/
     if (address == 0x2020) {
-        uint8_t buttons = 0b11111111;
+        uint8_t buttons = 0xFF;
 
-        if (key_status[0x27]) buttons ^= 0b1;
-        if (key_status[0x25]) buttons ^= 0b10;
+        if (key_status[0x27]) buttons ^= 1 << 0; // R
+        if (key_status[0x25]) buttons ^= 1 << 1; // L
+        if (key_status[0x26]) buttons ^= 1 << 2; // D
+        if (key_status[0x28]) buttons ^= 1 << 3; // U
 
-        if (key_status[0x28]) buttons ^= 0b100;
-        if (key_status[0x26]) buttons ^= 0b1000;
+        if (key_status['X']) buttons ^= 1 << 4; // B
+        if (key_status['Z']) buttons ^= 1 << 5; // A
 
-        if (key_status['X']) buttons ^= 0b10000;
-        if (key_status['Z']) buttons ^= 0b100000;
-
-        if (key_status[0x0d]) buttons ^= 0b10000000;
-        if (key_status[0x20]) buttons ^= 0b10000000;
+        if (key_status[0x20]) buttons ^= 1 << 6; // Select
+        if (key_status[0x0d]) buttons ^= 1 << 7; // Start
 
         return buttons;
     }
 
-
-    // HI ROM. Last 16384 bytes of ROM
     if (address >= 0xC000) {
-        return ROM[rom_size - 16384 + (address - 0xC000)]; // TODO: precalculate once
+        return ROM[rom_size - 16384 + (address - 0xC000)];
     }
 
-    // LO ROM bank
     if (address >= 0x8000 && address <= 0xBFFF) {
         return ROM[bank + (address - 0x8000)];
     }
@@ -249,7 +169,6 @@ extern "C" uint8_t Rd6502(uint16_t address) {
         return VRAM[address - 0x4000];
     }
 
-    printf("READ >>>>>>>>> 0x%04x PC:%04x\r\n", address, cpu.PC.W);
     return 0xFF;
 }
 
@@ -264,13 +183,18 @@ extern "C" void Wr6502(uint16_t address, uint8_t value) {
         return;
     }
 
-    if (address >= 0x2008 && address <= 0x200D) {
-        printf("DMA register write\n");
+    if (address >= 0x2008 && address <= 0x200C) {
+        dma_regs[address - 0x2008] = value;
+        return;
+    }
+    if (address == 0x200D) {
+        if (value & 0x80) {
+            dma_pending = true;
+        }
         return;
     }
 
     if (address >= 0x2021 && address <= 0x2022) {
-        printf("Link port\n");
         return;
     }
 
@@ -288,53 +212,28 @@ extern "C" void Wr6502(uint16_t address, uint8_t value) {
         return sound_noise_write(address - 0x2028, value);
     }
 
-
     if ((address >= 0x202C && address <= 0x202E)) {
         return sound_noise_write(address - 0x202C, value);
     }
-/* IRQ Timer:
-    7       0
-    ---------
-    TTTT TTTT
 
-    T: IRQ Timer.  Readable and writable.
-
-    When a value is written to this register, the timer will start decrementing until it is 00h, then it will stay at 00h.  When the timer expires, it sets a flag which triggers an IRQ.  This timer is clocked by a prescaler, which is reset when the timer is written to.  This prescaler can divide the system clock by 256 or 16384.
-
-    Writing 00h to the IRQ Timer register results in an instant IRQ. It does not wrap to FFh and continue counting;  it just stays at 00h and fires off an IRQ.
-*/
     if (address == 0x2023) {
         irq_timer_counter = value;
-
+        irq_timer_flag = false;
+        irq_timer_cycle_count = 0;
         if (value == 0) {
-            Int6502(&cpu, INT_IRQ);
-            irq_timer_expired = true;
+            irq_timer_flag = true;
+            if (irq_enabled) {
+                Int6502(&cpu, INT_IRQ);
+            }
         }
-        printf("irq_timer_counter %d\n", value);
-//        timer_prescaler = 256;
         return;
     }
 
-/*
- * System Control:
-    7       0
-    ---------
-    BBBS D?IN
-
-   B: Bank select bits for 8000-BFFF.
-   N: Enable the NMI (1 = enable)
-   I: Enable the IRQ (1 = enable)
-   S: IRQ Timer prescaler.  1 = divide by 16384, 0 = divide by 256
-   D: Display enable. 1 = enable display, 0 = disable display
-
-   Writing to this register resets the LCD rendering system and makes it start rendering from the upper left corner, regardless of the bit pattern
- */
     if (address == 0x2026) {
         bank = (value >> 5) * 16384;
-        nmi_enabled = 1 == (value & 1);
-        irq_enabled = 2 == (value & 2);
-        timer_prescaler = 1 == (value & 5) ? 16384 : 256;
-        printf("timer_prescaler irq_enabled nmi_enabled  %d %d %d 0x%02x\n", timer_prescaler, irq_enabled, nmi_enabled, value);
+        nmi_enabled = (value & 1) != 0;
+        irq_enabled = (value & 2) != 0;
+        timer_prescaler = (value & 0x10) ? 16384 : 256;
         return;
     }
 
@@ -342,31 +241,51 @@ extern "C" void Wr6502(uint16_t address, uint8_t value) {
         VRAM[address - 0x4000] = value;
         return;
     }
+}
 
-    printf("WRITE >>>>>>>>> 0x%04x : 0x%02x PC:%04x\r\n", address, value, cpu.PC.W);
+static uint16_t Vstart_frame = 0;
+
+void render_scanline(int y) {
+    if (y == 0) {
+        Vstart_frame = (lcd_registers[3] * 0x30) & 0x1FFF;
+        if (Vstart_frame >= 0x1FE0) Vstart_frame = 0;
+    }
+
+    uint16_t Vtemp = Vstart_frame + (lcd_registers[2] >> 2);
+    Vtemp &= 0x1FFF;
+
+    uint8_t x_scroll_fine = (lcd_registers[2] & 0x03);
+
+    uint8_t oldpix = VRAM[Vtemp++];
+    Vtemp &= 0x1FFF;
+
+    auto* screen_line = &SCREEN[y][0];
+    uint8_t lcd_x_size = lcd_registers[0] ? lcd_registers[0] : 160;
+
+    for (int x_byte = 0; x_byte < (lcd_x_size >> 2); x_byte++) {
+        uint8_t newpix = VRAM[Vtemp++];
+        Vtemp &= 0x1FFF;
+
+        uint16_t pixels = (newpix << 8) | oldpix;
+
+        uint8_t outpixels = (uint8_t)(pixels >> (x_scroll_fine * 2));
+
+        int screen_x = x_byte * 4;
+        if (screen_x < 160) screen_line[screen_x + 0] = watara_palette[outpixels & 3];
+        if (screen_x + 1 < 160) screen_line[screen_x + 1] = watara_palette[(outpixels >> 2) & 3];
+        if (screen_x + 2 < 160) screen_line[screen_x + 2] = watara_palette[(outpixels >> 4) & 3];
+        if (screen_x + 3 < 160) screen_line[screen_x + 3] = watara_palette[(outpixels >> 6) & 3];
+
+        oldpix = newpix;
+    }
+
+    uint8_t x_size_reg = lcd_registers[0] ? lcd_registers[0] : 160;
+    Vstart_frame += ((x_size_reg > 0xC3) ? 0x60 : 0x30);
+    Vstart_frame &= 0x1FFF;
+    if (Vstart_frame >= 0x1FE0) Vstart_frame = 0;
 }
 
 extern "C" byte Loop6502(M6502 *R) {
-    static int timer = 0;
-
-    if (!irq_timer_expired && irq_timer_counter == 0) {
-        printf("Counter expired, IRQ\n");
-        irq_timer_expired = true;
-        return INT_IRQ;
-    }
-
-    if (timer_prescaler == 256) {
-        irq_timer_counter--;
-        // printf("irq_timer_counter tick %i\n", irq_timer_counter);
-    } else {
-        timer += 256;
-        if (timer == timer_prescaler) {
-            irq_timer_counter--;
-            // printf("irq_timer_counter tick %i\n", irq_timer_counter);
-            timer = 0;
-        }
-    }
-
     return INT_QUIT;
 }
 
@@ -391,8 +310,8 @@ int main(int argc, char **argv) {
     if (!mfb_open("Watara Supervision", WATARA_SCREEN_WIDTH, WATARA_SCREEN_HEIGHT, scale))
         return 0;
 
+    updateEvent = CreateEvent(NULL, 1, 1, NULL);
     CreateThread(NULL, 0, SoundThread, NULL, 0, NULL);
-    CreateThread(NULL, 0, TicksThread, NULL, 0, NULL);
 
     readfile(argv[1], ROM);
     memset(VRAM, 0x00, sizeof(VRAM));
@@ -401,43 +320,86 @@ int main(int argc, char **argv) {
 
     sound_init();
 
-    cpu.IPeriod = 256;
+    int scanline_y = 0;
+    int cycle_counter = 0;
+    const int cycles_per_scanline = 246;
+    int nmi_cycle_counter = 0;
+    const int nmi_period = 65536;
+
+    cpu.IPeriod = 100;
+
     for (;;) {
-        for (int i = 0; i < 256; i++) {
-            Run6502(&cpu);
+        Run6502(&cpu);
+        int cycles_ran = cpu.IPeriod - cpu.ICount;
 
-            /* render scanline */
-            {
-                auto *screen = (uint16_t *) &SCREEN;
-                int offset = lcd_registers[2] / 4 + lcd_registers[3] * 0x30;
+        if (dma_pending) {
+            dma_pending = false;
 
-                for (int y = 0; y < WATARA_SCREEN_HEIGHT; y++) {
-                    auto *vram_line = VRAM + offset;
-                    uint8_t pixel = *vram_line++;
+            uint16_t source = dma_regs[0] | (dma_regs[1] << 8);
+            uint16_t dest = dma_regs[2] | (dma_regs[3] << 8);
+            uint16_t len = dma_regs[4];
+            int bytes_to_copy = len ? len * 16 : 4096;
 
-                    for (int x = lcd_registers[2] & 3; x < lcd_registers[0];) {
-                        screen[x++] = watara_palette[pixel & 3];
-                        pixel >>= 2;
-                        screen[x++] = watara_palette[pixel & 3];
-                        pixel >>= 2;
-                        screen[x++] = watara_palette[pixel & 3];
-                        pixel >>= 2;
-                        screen[x++] = watara_palette[pixel & 3];
+            for (int i = 0; i < bytes_to_copy; i++) {
+                uint8_t byte = Rd6502(source + i);
+                if ((dest + i) >= 0x4000 && (dest + i) < 0x6000) {
+                    VRAM[(dest + i) - 0x4000] = byte;
+                }
+            }
 
-                        pixel = *vram_line++;
+            source += bytes_to_copy;
+            dest += bytes_to_copy;
+            dma_regs[0] = source & 0xFF;
+            dma_regs[1] = source >> 8;
+            dma_regs[2] = dest & 0xFF;
+            dma_regs[3] = dest >> 8;
+            dma_regs[4] = 0;
+
+            int cycles_taken = (bytes_to_copy / 5) * 6;
+            cycles_ran += cycles_taken;
+        }
+
+        cycle_counter += cycles_ran;
+        nmi_cycle_counter += cycles_ran;
+
+        sound_run(cycles_ran, audio_buffer, sample_index);
+        if (sample_index >= AUDIO_BUFFER_LENGTH * 2) {
+             SetEvent(updateEvent);
+             sample_index = 0;
+        }
+
+        if (irq_timer_counter > 0) {
+            irq_timer_cycle_count += cycles_ran;
+            while (irq_timer_cycle_count >= timer_prescaler) {
+                irq_timer_cycle_count -= timer_prescaler;
+                irq_timer_counter--;
+                if (irq_timer_counter == 0) {
+                    irq_timer_flag = true;
+                    if (irq_enabled) {
+                        Int6502(&cpu, INT_IRQ);
                     }
-                    screen += 160;
-                    offset += 0x30;
+                    break;
                 }
             }
         }
 
-        // The NMI occurs every 65536 clock cycles (61.04Hz) regardless of the rate that the LCD refreshes.
-        if (nmi_enabled)
-            Int6502(&cpu, INT_NMI);
+        if (cycle_counter >= cycles_per_scanline) {
+            cycle_counter -= cycles_per_scanline;
 
+            render_scanline(scanline_y);
+            scanline_y++;
 
-        if (mfb_update(SCREEN, 60) == -1)
-            return 1;
+            if (scanline_y >= 160) {
+                scanline_y = 0;
+                if (mfb_update(SCREEN, 60) == -1)
+                    return 1;
+            }
+        }
+
+        if (nmi_cycle_counter >= nmi_period) {
+            nmi_cycle_counter -= nmi_period;
+            if (nmi_enabled)
+                Int6502(&cpu, INT_NMI);
+        }
     }
 }

@@ -1,0 +1,1 @@
+/usr/bin/c++ CMakeFiles/watara.dir/src/WinMiniFB.c.o CMakeFiles/watara.dir/src/m6502/m6502.c.o CMakeFiles/watara.dir/src/main.cpp.o CMakeFiles/watara.dir/src/sound.cpp.o -o /app/bin/watara  -lwinmm
